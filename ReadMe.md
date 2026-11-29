@@ -395,7 +395,18 @@ Two things to know:
   `./setup.sh stow-home` relinks it.
 - Idle and lock timings are no longer Hyprland's business. 4.0 retired `hypridle`, `hyprlock`,
   and `waybar` in favour of `omarchy-shell`, which reads `idle.screensaver` and `idle.lock`
-  (seconds) from `~/.config/omarchy/shell.json`. That file is currently untracked.
+  (seconds) from `~/.config/omarchy/shell.json`. That file is untracked.
+
+## Omarchy notifications
+
+The `omarchy/` Stow package contains the notification service from Omarchy 4.5.0-3
+with its popups centered below the top bar. On Omarchy, `./setup.sh` and
+`./setup.sh stow-home` both link and enable `kellen.notifications`. The installer
+preserves the other settings in `shell.json`.
+
+Rerun `./setup.sh stow-home` after a shell config reset to re-enable the clone.
+Changes to Omarchy's built-in notification service can be merged into the copy
+in this repo.
 
 ## Neovim
 
@@ -563,13 +574,14 @@ position you want it to run.
 
 ### Symlinking dotfiles
 
-Dotfiles are split into three `stow` packages:
+Dotfiles are split into four `stow` packages:
 
 | Package   | Contents                                                                                                           | Stowed on |
 | --------- | ------------------------------------------------------------------------------------------------------------------ | --------- |
 | `shared/` | `.zshrc`, `.gitconfig-common`, `.gitignore_global`, Ghostty, Rex, tmux, Neovim, Cursor hooks, `.local/bin`         | always    |
 | `macos/`  | `.gitconfig` (work email), `.ssh/config`, `.aerospace.toml`, `.zshrc.local` (work aliases), Ghostty `config-local` | macOS     |
 | `linux/`  | `.gitconfig` (personal email), plus Hyprland on non-Debian Linux                                                 | Linux     |
+| `omarchy/` | Top-center notification service                                                                                | Omarchy   |
 
 `shared/.zshrc` sources `~/.zshrc.local` if present, so machine- or work-specific aliases
 live in `macos/.zshrc.local` and are only stowed on macOS.
@@ -581,8 +593,7 @@ machine. VS Code is gone entirely — the editor, its extension list and the `co
 were all removed in favour of LazyVim, so `brewdump` passes `--no-vscode` to keep extensions
 from creeping back into the `Brewfile`. Neovim is the exception — see [Neovim](#neovim).
 
-The final step stows `shared` plus the package for the detected OS, so macOS never
-symlinks the Hyprland config and Linux never symlinks the AeroSpace config. Before
+The Stow step links `shared` and the packages for the detected OS. Before
 linking, any existing real file that would be replaced is renamed to `<file>.backup`
 (timestamped if a `.backup` already exists) so nothing is lost. Symlinks already
 managed by this repo are left untouched, so reruns stay clean.
