@@ -88,62 +88,6 @@ backup_conflicts() {
   done < <(find "$package" -type f)
 }
 
-enable_omarchy_notifications() {
-  local -x OMARCHY_PATH="$omarchy_path"
-  local id="kellen.notifications" builtin="omarchy.notifications"
-  local plugins attempt
-
-  if omarchy-shell shell ping >/dev/null 2>&1; then
-    omarchy-shell shell rescanPlugins >/dev/null
-    for ((attempt = 0; attempt < 40; attempt++)); do
-      plugins=$(omarchy plugin list --json)
-      if jq -e --arg id "$id" 'any(.[]; .id == $id)' <<<"$plugins" >/dev/null; then
-        if ! jq -e --arg id "$id" --arg builtin "$builtin" '
-          any(.[]; .id == $id and .enabled) and
-          any(.[]; .id == $builtin and (.enabled | not))
-        ' <<<"$plugins" >/dev/null; then
-          omarchy plugin enable "$id"
-        fi
-        return
-      fi
-      sleep 0.05
-    done
-    echo "Omarchy did not discover $id after stowing it." >&2
-    return 1
-  fi
-
-  # Without shell IPC, persist the same plugin selection for the next login.
-  local config="$HOME/.config/omarchy/shell.json"
-  local source current updated temporary
-  if [[ -L "$config" ]]; then
-    config=$(realpath -e -- "$config")
-  fi
-  source="$config"
-  [[ -e "$source" ]] || source="$omarchy_path/config/omarchy/shell.json"
-  if ! current=$(jq -ces 'select(length == 1) | .[0] | select(type == "object" and .version == 1)' "$source"); then
-    echo "Could not load a version 1 Omarchy shell config from $source." >&2
-    return 1
-  fi
-  updated=$(jq -c --arg id "$id" --arg builtin "$builtin" '
-    .plugins //= [] |
-    if any(.plugins[]; .id? == $id) then . else .plugins += [{id: $id}] end |
-    .disabledPlugins = ((.disabledPlugins // []) - [$id]) |
-    if .disabledPlugins | index($builtin) then .
-    else
-      .disabledPlugins += [$builtin] |
-      .cloneSourceRestores = (((.cloneSourceRestores // []) - [$id]) + [$id])
-    end
-  ' <<<"$current")
-  [[ "$current" != "$updated" ]] || return 0
-
-  temporary=$(mktemp -- "$config.XXXXXXXX")
-  if ! jq . <<<"$updated" >"$temporary" || ! mv -f -- "$temporary" "$config"; then
-    rm -f -- "$temporary"
-    return 1
-  fi
-  echo "Enabled $id for the next Omarchy session."
-}
-
 for package in "${packages[@]}"; do
   echo "🔗 Stowing $package dotfiles..."
   prune_orphans "$package"
@@ -154,6 +98,6 @@ for package in "${packages[@]}"; do
     stow --target="$HOME" --no-folding --restow --verbose "$package"
   fi
   if [[ "$package" == "omarchy" ]]; then
-    enable_omarchy_notifications
+    OMARCHY_PATH="$omarchy_path" bash "$repo_root/scripts/configure-omarchy-shell.sh"
   fi
 done

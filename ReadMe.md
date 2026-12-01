@@ -375,38 +375,36 @@ single press of those four keys and pattern-matches the process name.
 
 ## Hyprland config
 
-Omarchy 4.0 moved Hyprland config from `.conf` to Lua. `~/.config/hypr/*.lua` are user entry
-points that load Omarchy's defaults first, so they only need to hold overrides.
+Omarchy 4.0 moved Hyprland config from `.conf` to Lua. The Stow links point to
+`linux/.config/hypr/`, and the main config loads Omarchy's defaults before applying
+the local overrides.
 
-All of them are tracked in `linux/.config/hypr/`, including the ones that are still byte-for-byte
-Omarchy stock. That's deliberate: editing a file in place is then always enough, with no step
-where you have to remember to copy it into the repo first. Only `monitors.lua` currently differs
-from stock — it pins the Samsung ultrawide to `DP-1` at 120Hz, because that isn't the panel's
-preferred mode, and leaves a `preferred`/`auto` catch-all for any other display.
+- `monitors.lua` pins the Samsung ultrawide on `DP-1` to 5120×1440 at 120 Hz and uses
+  preferred mode and automatic scaling for other displays.
+- `hyprland.lua` places Ghostty on workspace 1, and `autostart.lua` launches it at login.
+- `bindings.lua` unbinds `Super+G`, Omarchy's window-grouping shortcut.
 
-`omarchy-refresh-hyprland` pulls in improved upstream defaults after an Omarchy update. It
-writes _through_ the stow symlinks, so the result lands in this repo as a reviewable
-`git diff`. It also refreshes `monitors.lua`, so re-apply the monitor block afterwards.
+`omarchy refresh hyprland` copies stock templates through the Stow symlinks and backs up
+the old files. Review `git diff -- linux/.config/hypr` and restore the overrides above
+if you run it. Omarchy's monitor-scaling shortcut, `Super+/`, updates the tracked
+`monitors.lua` through its symlink, so scale changes show up in Git.
 
-Two things to know:
+## Omarchy shell
 
-- `super`+`/` (monitor scaling) persists the new scale by running `sed -i` on `monitors.lua`,
-  which **replaces the symlink with a real file** and silently detaches it from the repo.
-  `./setup.sh stow-home` relinks it.
-- Idle and lock timings are no longer Hyprland's business. 4.0 retired `hypridle`, `hyprlock`,
-  and `waybar` in favour of `omarchy-shell`, which reads `idle.screensaver` and `idle.lock`
-  (seconds) from `~/.config/omarchy/shell.json`. That file is untracked.
+On Omarchy, `./setup.sh` and `./setup.sh stow-home` link and enable the top-center
+notification plugin, keep automatic idle locking off, and restore the clock format,
+world-clock cities, and Activity Monitor in its expanded view. Setup installs Activity Monitor
+from its upstream repository if needed. Setup backs up an existing `shell.json` before
+writing changes.
 
-## Omarchy notifications
+The `omarchy/` Stow package contains the notification service from Omarchy 4.5.0-3.
+After an Omarchy update, run `./scripts/refresh-omarchy-notifications.sh` to stage the
+installed service, apply the top-center patch, and validate it before updating the
+tracked copy. If the patch fails, update `scripts/omarchy-notifications.patch` for the
+new release. After a successful refresh, review the diff, run `./setup.sh stow-home`,
+and restart with `omarchy restart shell`.
 
-The `omarchy/` Stow package contains the notification service from Omarchy 4.5.0-3
-with its popups centered below the top bar. On Omarchy, `./setup.sh` and
-`./setup.sh stow-home` both link and enable `kellen.notifications`. The installer
-preserves the other settings in `shell.json`.
-
-Rerun `./setup.sh stow-home` after a shell config reset to re-enable the clone.
-Changes to Omarchy's built-in notification service can be merged into the copy
-in this repo.
+Rerun `./setup.sh stow-home` after a shell config reset to restore these preferences.
 
 ## Neovim
 

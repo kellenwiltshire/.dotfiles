@@ -1,0 +1,37 @@
+--- a/Service.qml
++++ b/Service.qml
+@@ -65,8 +65,7 @@
+
+   // ------------------------------------------------------------- the bar
+   //
+-  // The deck hangs from the top-right corner, so it clears the bar only when
+-  // the bar is on the top or right edge and visible.
++  // The deck is centered along the top edge and clears a visible top bar.
+   readonly property var barRef: shell && shell.bar ? shell.bar : null
+   readonly property string barPosition: barRef ? String(barRef.position || "top") : "top"
+   readonly property bool barVertical: barPosition === "left" || barPosition === "right"
+@@ -1519,7 +1518,7 @@
+       exclusionMode: ExclusionMode.Ignore
+
+       // Constant width and full height, so the buffer is allocated once.
+-      anchors { top: true; bottom: true; right: true }
++      anchors { top: true; bottom: true }
+       implicitWidth: clipper.width + Style.space(10)
+
+       mask: Region { item: surface.showingNotifications ? deck : null }
+@@ -1534,12 +1533,12 @@
+       Item {
+         id: clipper
+         visible: surface.showingNotifications
+-        anchors.right: parent.right
++        anchors.horizontalCenter: parent.horizontalCenter
+         anchors.top: parent.top
+         anchors.topMargin: surface.margins.top
+-        // Room for the arrival's scale animation, and the gap from the edge.
++        // Leave equal room on both sides for the arrival's scale animation.
+         readonly property int motionInset: Style.spacing.sm
+-        width: service.notificationWidth + motionInset + surface.margins.right
++        width: service.notificationWidth + 2 * motionInset
+         height: deck.y + deck.height + motionInset
+         clip: true
+
