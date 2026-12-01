@@ -3,6 +3,7 @@
   "version": 1,
   "hooks": {
     "beforeSubmitPrompt": [{ "command": "./hooks/rex-agent-status", "timeout": 5 }],
-    "stop": [{ "command": "./hooks/rex-agent-status", "timeout": 5 }]
+    "stop": [{ "command": "./hooks/rex-agent-status", "timeout": 5 }],
+    "afterFileEdit": [{ "command": "./hooks/rex-agent-repo", "timeout": 5 }]
   }
 }

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Reports the repository the Cursor agent last edited as its terminal's directory with OSC 7, so Rex
+# actions that open in the focused pane's directory, like lazygit, open in that repository. Hooks have
+# no controlling terminal, so the sequence goes to the terminal of the nearest ancestor that has one.
+
+agent_terminal() {
+  local pid=$PPID tty
+  while [[ $pid -gt 1 ]]; do
+    tty=$(ps -o tty= -p "$pid" | tr -d ' ') || return 0
+    if [[ -n $tty && $tty != \?* ]]; then
+      echo "/dev/$tty"
+      return 0
+    fi
+    pid=$(ps -o ppid= -p "$pid" | tr -d ' ') || return 0
+  done
+}
+
+edited_directory=$(dirname "$(jq -er '.file_path')")
+[[ -d $edited_directory ]] || exit 0
+repo=$(git -C "$edited_directory" rev-parse --show-toplevel) || exit 0
+url_path=$(jq -rn --arg path "$repo" '$path | split("/") | map(@uri) | join("/")')
+
+terminal=$(agent_terminal)
+if [[ -n $terminal && -w $terminal ]]; then
+  printf '\e]7;file://%s%s\e\\' "$(hostname)" "$url_path" >"$terminal"
+fi
