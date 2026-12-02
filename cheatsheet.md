@@ -282,3 +282,38 @@ Identity and signing are configured for you; these are the parts worth rememberi
 
 Upload that public key to GitHub twice: once as an **authentication** key, once as a
 **signing** key for the Verified badge.
+
+## PR Watch
+
+macOS only. PRs show in the **PR Watch** tab in Rex, grouped by the session you added them from,
+with problems first. The tab's name shows how many are ready and failing, and clicking a
+notification opens its PR. The [ReadMe](ReadMe.md#pr-watch) explains how it works.
+
+| Command | Does |
+| --- | --- |
+| `prwatch add <url>...` | Watch PRs under the current Rex session's name |
+| `prwatch add <url> --automerge` | Also merge it once approved and mergeable, updating its branch if it falls behind |
+| `prwatch add <url> --category <name>` | Group it under `<name>` instead |
+| `prwatch automerge <pr> on` / `off` | Change automerge for a watched PR |
+| `prwatch rm <pr>` | Stop watching |
+| `prwatch list` | Print what's watched |
+| `prwatch rex-tab` | Reopen the tab if you closed it |
+| `prwatch poll` | Check everything now instead of waiting |
+| `prwatch install` / `uninstall` | Start or stop the launchd job, `./setup.sh prwatch` runs the first |
+| `tail -f ~/Library/Logs/prwatch.log` | Notifications, merges and errors as they happen |
+
+`<pr>` is the URL or `repo#number`, e.g. `hs-app-signup#1022`. Asking an agent to "add this PR
+to prwatch" works too.
+
+In the tab:
+
+| Key | Does |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Select a PR |
+| `o` or Enter | Open it; Cmd-clicking the PR number works too |
+| `m` `m` | Merge it (press twice) |
+| `a` | Toggle its automerge |
+| `u` | Update its branch from the base branch |
+| `x` | Stop watching it |
+| `c` | Clear every merged PR |
+| `r` | Poll now |

@@ -81,6 +81,8 @@ brew "shellcheck"
 brew "stow"
 # Very fast implementation of tldr in Rust
 brew "tealdeer"
+# Send macOS User Notifications from the command-line
+brew "terminal-notifier"
 # Terminal multiplexer
 brew "tmux"
 # Parser generator tool

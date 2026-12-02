@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""Watch GitHub pull requests in a Rex tab, grouped by the Rex session each one was added from."""
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import plistlib
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local/state/prwatch"
+WATCHED_FILE = STATE_DIR / "watched.json"
+STATUS_FILE = STATE_DIR / "status.json"
+STATE_LOCK_FILE = STATE_DIR / "lock"
+POLL_LOCK_FILE = STATE_DIR / "poll.lock"
+VIEW_PID_FILE = STATE_DIR / "view.pid"
+LOG_FILE = Path.home() / "Library/Logs/prwatch.log"
+
+LAUNCHD_LABEL = "local.prwatch"
+LAUNCHD_PLIST = Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+POLL_INTERVAL_SECONDS = 120
+POLL_WORKERS = 8
+FINISHED_RETENTION = datetime.timedelta(hours=24)
+
+REX_APP_CLI = (
+    Path.home()
+    / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+)
+REX_SESSION_LABEL = "PR Watch"
+REX_WINDOW_LABEL = "prwatch"
+TAB_LABEL_SEPARATOR = " · "
+UNSORTED_CATEGORY = "Unsorted"
+
+PR_FIELDS = "title,url,author,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup,headRefOid,mergedAt,closedAt"
+MERGEABLE_STATES = {"CLEAN", "HAS_HOOKS"}
+PENDING_CHECK_STATES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+FAILED_CHECK_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+MERGE_METHODS = [("squashMergeAllowed", "--squash"), ("mergeCommitAllowed", "--merge"), ("rebaseMergeAllowed", "--rebase")]
+VIEW_REFRESH_SECONDS = 15
+NOTICE_SECONDS = 5
+
+
+class PrwatchError(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def to_iso(moment):
+    return moment.isoformat(timespec="seconds")
+
+
+def from_iso(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def log(message):
+    print(f"{to_iso(now().astimezone())} {message}", flush=True)
+
+
+def run(argv):
+    result = subprocess.run(argv, capture_output=True, text=True)
+    if result.returncode != 0:
+        output = result.stderr.strip() or result.stdout.strip()
+        raise PrwatchError(f"{Path(argv[0]).name} {' '.join(argv[1:3])} failed: {output}")
+    return result.stdout
+
+
+def gh_json(args):
+    return json.loads(run(["gh", *args]))
+
+
+def short_name(url):
+    parts = url.rstrip("/").split("/")
+    return f"{parts[-3]}#{parts[-1]}"
+
+
+def prwatch_path():
+    return os.path.abspath(sys.argv[0])
+
+
+@contextmanager
+def file_lock(path):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def state_lock():
+    return file_lock(STATE_LOCK_FILE)
+
+
+def poll_lock():
+    return file_lock(POLL_LOCK_FILE)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, data):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(temporary, path)
+
+
+def load_watched():
+    return read_json(WATCHED_FILE, {"prs": []})["prs"]
+
+
+def save_watched(prs):
+    write_json(WATCHED_FILE, {"prs": prs})
+
+
+def load_status():
+    return read_json(STATUS_FILE, {"polled_at": None, "prs": {}})
+
+
+def find_watched(prs, reference):
+    reference = reference.rstrip("/")
+    matches = [
+        pr
+        for pr in prs
+        if pr["url"] == reference or short_name(pr["url"]) == reference or short_name(pr["url"]).endswith(reference)
+    ]
+    if len(matches) != 1:
+        found = ", ".join(short_name(pr["url"]) for pr in matches) or "nothing"
+        raise PrwatchError(f"'{reference}' matches {found}; use the PR's URL or repo#number")
+    return matches[0]
+
+
+def rex_cli():
+    found = shutil.which("rex")
+    if found:
+        return found
+    if REX_APP_CLI.exists():
+        return str(REX_APP_CLI)
+    raise PrwatchError("Can't find the rex command")
+
+
+def rex(*args):
+    return run([rex_cli(), "--autostart=false", *args])
+
+
+def rex_json(*args):
+    return json.loads(rex(*args, "--json"))
+
+
+def current_rex_session():
+    if not os.environ.get("REX_BLOCK"):
+        return None
+    session = rex_json("session", "inspect")
+    return {"session_id": session["session_id"], "label": session["label"]}
+
+
+def launchd_domain():
+    return f"gui/{os.getuid()}"
+
+
+def launchd_job_loaded():
+    result = subprocess.run(
+        ["launchctl", "print", f"{launchd_domain()}/{LAUNCHD_LABEL}"], capture_output=True, text=True
+    )
+    return result.returncode == 0
+
+
+def kickstart_poller():
+    run(["launchctl", "kickstart", f"{launchd_domain()}/{LAUNCHD_LABEL}"])
+
+
+def request_poll():
+    if launchd_job_loaded():
+        kickstart_poller()
+    else:
+        print("The poller isn't installed, so statuses won't update. Run: prwatch install", file=sys.stderr)
+
+
+def notify(pr, message):
+    log(f"notify [{pr['category']}] {message}")
+    run(
+        [
+            "terminal-notifier",
+            "-title",
+            "PR Watch",
+            "-subtitle",
+            pr["category"],
+            "-message",
+            message,
+            "-sound",
+            "Glass",
+            "-open",
+            pr["url"],
+        ]
+    )
+
+
+def check_state(check):
+    if check.get("state"):
+        return check["state"]
+    if check.get("status") and check["status"] != "COMPLETED":
+        return check["status"]
+    return check.get("conclusion") or "PENDING"
+
+
+def fetch_status(url):
+    pr = gh_json(["pr", "view", url, "--json", PR_FIELDS])
+    checks = [
+        {"name": check.get("context") or check.get("name") or "check", "state": check_state(check)}
+        for check in pr["statusCheckRollup"] or []
+    ]
+    failing = sorted({check["name"] for check in checks if check["state"] in FAILED_CHECK_STATES})
+    if failing:
+        ci = "failing"
+    elif any(check["state"] in PENDING_CHECK_STATES for check in checks):
+        ci = "running"
+    elif checks:
+        ci = "passing"
+    else:
+        ci = "none"
+    return {
+        "title": pr["title"],
+        "author": pr["author"]["login"],
+        "state": pr["state"],
+        "draft": pr["isDraft"],
+        "review": pr["reviewDecision"] or "",
+        "merge_state": pr["mergeStateStatus"],
+        "ci": ci,
+        "failing_checks": failing,
+        "head": pr["headRefOid"],
+        "finished_at": pr["mergedAt"] or pr["closedAt"],
+        "checked_at": to_iso(now()),
+    }
+
+
+def merge(url):
+    repository = url.split("://", 1)[-1].split("/pull/")[0]
+    allowed = gh_json(["repo", "view", repository, "--json", ",".join(key for key, _ in MERGE_METHODS)])
+    method = next((flag for key, flag in MERGE_METHODS if allowed[key]), None)
+    if method is None:
+        raise PrwatchError(f"{repository} allows no merge method")
+    run(["gh", "pr", "merge", url, method])
+
+
+def update_branch(url):
+    run(["gh", "pr", "update-branch", url])
+
+
+def is_renovate(status):
+    return "renovate" in status.get("author", "")
+
+
+def notify_on_changes(pr, status, previous):
+    if not previous.get("state"):
+        return
+    name = short_name(pr["url"])
+    if previous["state"] == "OPEN" and status["state"] == "MERGED":
+        notify(pr, f"{name} was merged")
+    elif previous["state"] == "OPEN" and status["state"] == "CLOSED":
+        notify(pr, f"{name} was closed without merging")
+    elif status["state"] == "OPEN":
+        if previous.get("review") != "APPROVED" and status["review"] == "APPROVED":
+            notify(pr, f"{name} was approved")
+        if previous.get("ci") != "failing" and status["ci"] == "failing":
+            notify(pr, f"{name} checks failing: {', '.join(status['failing_checks'])}")
+
+
+def attempt(pr, status, action, error_marker, failure, success):
+    try:
+        action(pr["url"])
+    except PrwatchError as error:
+        if status.get(error_marker) != str(error):
+            notify(pr, f"{failure}: {error}")
+        status[error_marker] = str(error)
+        return status
+    notify(pr, success)
+    return fetch_status(pr["url"])
+
+
+def automerge(pr, status, previous):
+    name = short_name(pr["url"])
+    same_head = previous.get("head") == status["head"]
+    for marker in ("merge_error", "update_error", "blocked_notice"):
+        if same_head and marker in previous:
+            status[marker] = previous[marker]
+
+    if not (pr["automerge"] and status["state"] == "OPEN" and status["review"] == "APPROVED" and not status["draft"]):
+        return status
+
+    if status["merge_state"] in MERGEABLE_STATES:
+        return attempt(pr, status, merge, "merge_error", f"Couldn't merge {name}", f"Merged {name}")
+
+    if status["merge_state"] == "BEHIND" and not is_renovate(status):
+        return attempt(
+            pr, status, update_branch, "update_error", f"Couldn't update {name}'s branch", f"Updated {name}'s branch"
+        )
+
+    if status["merge_state"] != "UNKNOWN" and status.get("blocked_notice") != status["merge_state"]:
+        notify(pr, f"{name} is approved but {describe_merge_state(status)[0]}")
+        status["blocked_notice"] = status["merge_state"]
+    return status
+
+
+def finished_long_ago(status):
+    if not status or status.get("state") not in ("MERGED", "CLOSED") or not status.get("finished_at"):
+        return False
+    return now() - from_iso(status["finished_at"]) > FINISHED_RETENTION
+
+
+def command_add(args):
+    session = None if args.category else current_rex_session()
+    category = args.category or (session["label"] if session else UNSORTED_CATEGORY)
+    with state_lock():
+        prs = load_watched()
+        for reference in args.prs:
+            url = gh_json(["pr", "view", reference, "--json", "url"])["url"]
+            pr = next((watched for watched in prs if watched["url"] == url), None)
+            if pr is None:
+                pr = {"url": url, "added_at": to_iso(now()), "automerge": False}
+                prs.append(pr)
+            pr["category"] = category
+            pr["session_id"] = session["session_id"] if session else None
+            if args.automerge is not None:
+                pr["automerge"] = args.automerge
+            print(f"Watching {short_name(url)} under {category}, automerge {'on' if pr['automerge'] else 'off'}")
+        save_watched(prs)
+    request_poll()
+
+
+def command_remove(args):
+    with state_lock():
+        prs = load_watched()
+        for reference in args.prs:
+            pr = find_watched(prs, reference)
+            prs.remove(pr)
+            print(f"Stopped watching {short_name(pr['url'])}")
+        save_watched(prs)
+
+
+def stop_watching(url):
+    with state_lock():
+        prs = load_watched()
+        prs.remove(find_watched(prs, url))
+        save_watched(prs)
+
+
+def toggle_automerge(url):
+    with state_lock():
+        prs = load_watched()
+        pr = find_watched(prs, url)
+        pr["automerge"] = not pr["automerge"]
+        save_watched(prs)
+    return pr["automerge"]
+
+
+def clear_merged():
+    with state_lock():
+        status = load_status()
+        merged = {url for url, pr_status in status["prs"].items() if pr_status.get("state") == "MERGED"}
+        save_watched([pr for pr in load_watched() if pr["url"] not in merged])
+        status["prs"] = {url: pr_status for url, pr_status in status["prs"].items() if url not in merged}
+        write_json(STATUS_FILE, status)
+    return len(merged)
+
+
+def command_automerge(args):
+    with state_lock():
+        prs = load_watched()
+        pr = find_watched(prs, args.pr)
+        pr["automerge"] = args.setting == "on"
+        save_watched(prs)
+    print(f"Automerge {args.setting} for {short_name(pr['url'])}")
+    request_poll()
+
+
+def command_list(args):
+    prs = load_watched()
+    if not prs:
+        print("No PRs watched")
+    for pr in sorted(prs, key=lambda pr: (pr["category"], pr["url"])):
+        print(f"{pr['category']}\t{short_name(pr['url'])}\tautomerge {'on' if pr['automerge'] else 'off'}\t{pr['url']}")
+
+
+def check_pr(pr, previous):
+    try:
+        status = fetch_status(pr["url"])
+        notify_on_changes(pr, status, previous)
+        return automerge(pr, status, previous)
+    except PrwatchError as error:
+        log(f"{short_name(pr['url'])}: {error}")
+        return dict(previous, error=str(error))
+
+
+def check_prs(prs):
+    previous_statuses = load_status()["prs"]
+    with ThreadPoolExecutor(max_workers=POLL_WORKERS) as pool:
+        statuses = list(pool.map(lambda pr: check_pr(pr, previous_statuses.get(pr["url"], {})), prs))
+    return {pr["url"]: status for pr, status in zip(prs, statuses)}
+
+
+def command_poll(args):
+    with poll_lock():
+        unchecked = load_watched()
+        while unchecked:
+            checked = check_prs(unchecked)
+            with state_lock():
+                statuses = {**load_status()["prs"], **checked}
+                kept = [pr for pr in load_watched() if not finished_long_ago(statuses.get(pr["url"]))]
+                save_watched(kept)
+                write_json(
+                    STATUS_FILE,
+                    {
+                        "polled_at": to_iso(now()),
+                        "prs": {pr["url"]: statuses[pr["url"]] for pr in kept if pr["url"] in statuses},
+                    },
+                )
+            unchecked = [pr for pr in kept if pr["url"] not in statuses]
+
+
+def command_install(args):
+    agents_dir = LAUNCHD_PLIST.parent
+    if not agents_dir.exists():
+        agents_dir.mkdir()
+    if not os.access(agents_dir, os.W_OK):
+        raise PrwatchError(f"{agents_dir} isn't writable. Make it yours with: sudo chown \"$USER\":staff {agents_dir}")
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCHD_PLIST.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": LAUNCHD_LABEL,
+                "ProgramArguments": [prwatch_path(), "poll"],
+                "StartInterval": POLL_INTERVAL_SECONDS,
+                "RunAtLoad": True,
+                "ProcessType": "Background",
+                "EnvironmentVariables": {"PATH": LAUNCHD_PATH},
+                "StandardOutPath": str(LOG_FILE),
+                "StandardErrorPath": str(LOG_FILE),
+            }
+        )
+    )
+    if launchd_job_loaded():
+        run(["launchctl", "bootout", f"{launchd_domain()}/{LAUNCHD_LABEL}"])
+    run(["launchctl", "bootstrap", launchd_domain(), str(LAUNCHD_PLIST)])
+    print(f"Installed {LAUNCHD_PLIST}; polling every {POLL_INTERVAL_SECONDS // 60} minutes, logging to {LOG_FILE}")
+
+
+def command_uninstall(args):
+    if launchd_job_loaded():
+        run(["launchctl", "bootout", f"{launchd_domain()}/{LAUNCHD_LABEL}"])
+    if LAUNCHD_PLIST.exists():
+        LAUNCHD_PLIST.unlink()
+    print("Uninstalled the poller")
+
+
+def view_is_running():
+    try:
+        pid = int(VIEW_PID_FILE.read_text())
+    except FileNotFoundError:
+        return False
+    result = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    return result.returncode == 0 and "prwatch view" in result.stdout
+
+
+def command_rex_tab(args):
+    if view_is_running():
+        print("The PR Watch view is already running")
+        return
+    view_command = ["--", prwatch_path(), "view"]
+    session = next(
+        (session for session in rex_json("ls")["sessions"] if session["label"] == REX_SESSION_LABEL), None
+    )
+    if session is None:
+        rex("new", REX_SESSION_LABEL, "--window", REX_WINDOW_LABEL, *view_command)
+        print(f"Opened the {REX_SESSION_LABEL} session")
+        return
+    stale_windows = [
+        window["window_id"]
+        for window in rex_json("window", "ls", "-s", session["session_id"])["windows"]
+        if window["label"].split(TAB_LABEL_SEPARATOR)[0] == REX_WINDOW_LABEL
+    ]
+    rex("window", "new", "-s", session["session_id"], REX_WINDOW_LABEL, "--focus=false", *view_command)
+    if stale_windows:
+        rex("window", "close", "-s", session["session_id"], *stale_windows)
+    print(f"Opened the {REX_WINDOW_LABEL} tab in {REX_SESSION_LABEL}")
+
+
+COLORS = {"green": "32", "yellow": "33", "red": "31", "cyan": "36", "dim": "2", "bold": "1"}
+
+
+def styled(text, color):
+    return f"\x1b[{COLORS[color]}m{text}\x1b[0m" if color else text
+
+
+def hyperlink(text, url):
+    return f"\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\"
+
+
+def describe_review(status):
+    return {
+        "APPROVED": ("approved", "green"),
+        "CHANGES_REQUESTED": ("changes requested", "red"),
+        "REVIEW_REQUIRED": ("needed", "yellow"),
+    }.get(status.get("review"), ("—", "dim"))
+
+
+def describe_ci(status):
+    if status.get("ci") == "failing":
+        names = ", ".join(name.replace("continuous-integration/", "") for name in status["failing_checks"])
+        return f"✗ {names}", "red"
+    return {"passing": ("✓ passing", "green"), "running": ("… running", "yellow")}.get(status.get("ci"), ("—", "dim"))
+
+
+def describe_merge_state(status):
+    if status.get("state") == "MERGED":
+        return "merged", "green"
+    if status.get("state") == "CLOSED":
+        return "closed", "dim"
+    if status.get("merge_error"):
+        return "merge failed", "red"
+    if status.get("update_error"):
+        return "update failed", "red"
+    if status.get("draft"):
+        return "draft", "dim"
+    return {
+        "CLEAN": ("ready", "green"),
+        "HAS_HOOKS": ("ready", "green"),
+        "BLOCKED": ("blocked", "yellow"),
+        "BEHIND": ("behind base", "yellow"),
+        "UNSTABLE": ("unstable", "yellow"),
+        "DIRTY": ("conflicts", "red"),
+    }.get(status.get("merge_state"), ("checking", "dim"))
+
+
+def time_ago(moment):
+    seconds = int((now() - moment).total_seconds())
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    return f"{seconds // 3600}h ago"
+
+
+def session_labels():
+    try:
+        return {session["session_id"]: session["label"] for session in rex_json("ls")["sessions"]}, None
+    except PrwatchError as error:
+        return {}, f"Showing saved session names; couldn't read Rex sessions: {error}"
+
+
+def poller_health(polled_at):
+    if not launchd_job_loaded():
+        return "The poller isn't installed, so nothing updates or merges. Run: prwatch install", "red"
+    if polled_at is None:
+        return "Waiting for the first poll", "dim"
+    age = now() - from_iso(polled_at)
+    if age > datetime.timedelta(seconds=POLL_INTERVAL_SECONDS * 2 + 60):
+        return f"The last poll was {time_ago(from_iso(polled_at))}; check {LOG_FILE}", "yellow"
+    return None
+
+
+def pr_row(pr, status):
+    if not status:
+        return [(short_name(pr["url"]), None, pr["url"]), ("waiting for first poll", "dim", None)] + [("", None, None)] * 3 + [
+            ("on" if pr["automerge"] else "off", "cyan" if pr["automerge"] else "dim", None)
+        ]
+    title = (f"⚠ {status['error']}", "red") if status.get("error") else (status["title"], None)
+    return [
+        (short_name(pr["url"]), None, pr["url"]),
+        (*title, None),
+        (*describe_review(status), None),
+        (*describe_ci(status), None),
+        (*describe_merge_state(status), None),
+        ("on" if pr["automerge"] else "off", "cyan" if pr["automerge"] else "dim", None),
+    ]
+
+
+def attention_order(pr, status):
+    status = status or {}
+    finished = status.get("state") in ("MERGED", "CLOSED")
+    shown_colors = {describe_review(status)[1], describe_ci(status)[1], describe_merge_state(status)[1]}
+    broken = bool(status.get("error")) or "red" in shown_colors
+    return finished, not broken, pr["url"]
+
+
+TABLE_HEADERS = ["PR", "TITLE", "REVIEW", "CI", "MERGE", "AUTO"]
+TABLE_GAP = 2
+TABLE_INDENT = 2
+
+
+def column_widths(rows, width):
+    title_column = 1
+    ci_column = 3
+    ci_max_width = 20
+    widths = [max([len(header)] + [len(row[index][0]) for row in rows]) for index, header in enumerate(TABLE_HEADERS)]
+    widths[ci_column] = min(widths[ci_column], ci_max_width)
+    others = sum(widths) - widths[title_column] + TABLE_GAP * (len(TABLE_HEADERS) - 1) + TABLE_INDENT
+    widths[title_column] = max(10, min(widths[title_column], width - others))
+    return widths
+
+
+def format_table(rows, widths, selected):
+    def cell(text, color, url, index):
+        limit = widths[index]
+        if len(text) > limit:
+            text = text[: limit - 1] + "…"
+        padding = " " * (limit - len(text))
+        shown = styled(text, color)
+        return (hyperlink(shown, url) if url else shown) + padding
+
+    gap = " " * TABLE_GAP
+    indent = " " * TABLE_INDENT
+    lines = [indent + styled(gap.join(header.ljust(widths[i]) for i, header in enumerate(TABLE_HEADERS)), "dim")]
+    for index, row in enumerate(rows):
+        marker = styled("›".ljust(TABLE_INDENT), "cyan") if index == selected else indent
+        lines.append(marker + gap.join(cell(*row[i], i) for i in range(len(TABLE_HEADERS))).rstrip())
+    return lines
+
+
+def is_ready(status):
+    return status.get("state") == "OPEN" and not status.get("draft") and status.get("merge_state") in MERGEABLE_STATES
+
+
+def summary_counts(statuses):
+    open_statuses = [status for status in statuses if status.get("state") == "OPEN"]
+    return {
+        "ready": sum(is_ready(status) for status in open_statuses),
+        "failing": sum(status.get("ci") == "failing" for status in open_statuses),
+        "behind": sum(status.get("merge_state") == "BEHIND" for status in open_statuses),
+        "conflicts": sum(status.get("merge_state") == "DIRTY" for status in open_statuses),
+        "merged": sum(status.get("state") == "MERGED" for status in statuses),
+    }
+
+
+SUMMARY_COLORS = {"ready": "green", "failing": "red", "behind": "yellow", "conflicts": "red", "merged": "dim"}
+TAB_COUNTS = ["ready", "failing"]
+
+
+def tab_label(counts):
+    return TAB_LABEL_SEPARATOR.join([REX_WINDOW_LABEL] + [f"{counts[name]} {name}" for name in TAB_COUNTS if counts[name]])
+
+
+def file_signature():
+    def modified(path):
+        try:
+            return path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+
+    return modified(WATCHED_FILE), modified(STATUS_FILE), shutil.get_terminal_size()
+
+
+def read_keys(timeout):
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    return os.read(sys.stdin.fileno(), 64) if ready else b""
+
+
+def split_keys(data):
+    text = data.decode("latin-1")
+    keys = []
+    while text:
+        length = 3 if text.startswith("\x1b[") else 1
+        keys.append(text[:length])
+        text = text[length:]
+    return keys
+
+
+NAVIGATION_KEYS = {"j": 1, "k": -1, "\x1b[B": 1, "\x1b[A": -1}
+FOOTER = "j/k select · o open · m merge · a automerge · u update branch · x unwatch · c clear merged · r poll"
+
+
+class View:
+    def __init__(self):
+        self.window = rex_json("window", "inspect") if os.environ.get("REX_BLOCK") else None
+        self.tab_label = self.window["label"] if self.window else None
+        self.order = []
+        self.selected_url = None
+        self.notice = None
+        self.notice_until = 0.0
+        self.merge_armed_for = None
+        self.actions = {"c": self.clear_merged_prs, "r": self.poll_now}
+        self.pr_actions = {
+            "o": self.open_pr,
+            "\n": self.open_pr,
+            "\r": self.open_pr,
+            "m": self.merge_pr,
+            "a": self.toggle_pr_automerge,
+            "u": self.update_pr_branch,
+            "x": self.unwatch_pr,
+        }
+
+    def say(self, text, color):
+        self.notice = (text, color)
+        self.notice_until = time.monotonic() + NOTICE_SECONDS
+
+    def shown_notice(self):
+        return self.notice if time.monotonic() < self.notice_until else None
+
+    def signature(self):
+        return file_signature(), self.shown_notice(), self.selected_url
+
+    def rename_tab(self, label):
+        if self.window is None or label == self.tab_label:
+            return
+        rex("window", "rename", "-s", self.window["session_id"], self.window["window_id"], label)
+        self.tab_label = label
+
+    def render(self):
+        width, height = shutil.get_terminal_size()
+        prs = load_watched()
+        status = load_status()
+        labels, label_problem = session_labels()
+        statuses = {pr["url"]: status["prs"].get(pr["url"]) for pr in prs}
+        counts = summary_counts([pr_status for pr_status in statuses.values() if pr_status])
+        try:
+            self.rename_tab(tab_label(counts))
+        except PrwatchError as error:
+            self.say(f"Couldn't rename the tab: {error}", "red")
+
+        groups = {}
+        for pr in sorted(prs, key=lambda pr: attention_order(pr, statuses[pr["url"]])):
+            groups.setdefault(labels.get(pr.get("session_id"), pr["category"]), []).append(pr)
+        self.order = [pr["url"] for category in sorted(groups) for pr in groups[category]]
+        if self.selected_url not in self.order:
+            self.selected_url = self.order[0] if self.order else None
+
+        header = styled("PR Watch", "bold")
+        if status["polled_at"]:
+            polled = from_iso(status["polled_at"])
+            header += styled(f"  polled {polled.astimezone().strftime('%H:%M:%S')} ({time_ago(polled)})", "dim")
+        summary = " · ".join(styled(f"{count} {name}", SUMMARY_COLORS[name]) for name, count in counts.items() if count)
+        if summary:
+            header += "  " + summary
+        notice = self.shown_notice()
+        lines = [header, styled(*notice) if notice else ""]
+
+        health = poller_health(status["polled_at"])
+        if health:
+            lines += [styled(*health), ""]
+        if not prs:
+            lines.append("No PRs watched. Add one with: prwatch add <pr-url> [--automerge]")
+
+        rows = {pr["url"]: pr_row(pr, statuses[pr["url"]]) for pr in prs}
+        widths = column_widths(list(rows.values()), width)
+        selected_line = 0
+        for category in sorted(groups):
+            urls = [pr["url"] for pr in groups[category]]
+            selected = urls.index(self.selected_url) if self.selected_url in urls else None
+            if selected is not None:
+                selected_line = len(lines) + 2 + selected
+            lines += [styled(category, "bold")] + format_table([rows[url] for url in urls], widths, selected) + [""]
+
+        if label_problem:
+            lines.append(styled(label_problem, "yellow"))
+        lines.append(styled(FOOTER, "dim"))
+        top = max(0, selected_line + 1 - height)
+        sys.stdout.write("\x1b[H\x1b[2J" + "\n".join(lines[top : top + height]))
+        sys.stdout.flush()
+
+    def handle(self, key):
+        if key != "m":
+            self.merge_armed_for = None
+        try:
+            if key in NAVIGATION_KEYS:
+                self.move(NAVIGATION_KEYS[key])
+            elif key in self.actions:
+                self.actions[key]()
+            elif key in self.pr_actions:
+                pr = self.selected_pr()
+                if pr:
+                    self.pr_actions[key](pr)
+        except PrwatchError as error:
+            self.say(str(error), "red")
+
+    def move(self, step):
+        if self.selected_url not in self.order:
+            return
+        index = self.order.index(self.selected_url) + step
+        self.selected_url = self.order[max(0, min(index, len(self.order) - 1))]
+
+    def selected_pr(self):
+        return next((pr for pr in load_watched() if pr["url"] == self.selected_url), None)
+
+    def show_progress(self, text):
+        self.say(text, "yellow")
+        self.render()
+
+    def poll_soon(self):
+        if launchd_job_loaded():
+            kickstart_poller()
+
+    def poll_now(self):
+        if not launchd_job_loaded():
+            self.say("The poller isn't installed. Run: prwatch install", "red")
+            return
+        kickstart_poller()
+        self.say("Polling now", "green")
+
+    def clear_merged_prs(self):
+        cleared = clear_merged()
+        if cleared == 0:
+            self.say("No merged PRs to clear", "dim")
+        else:
+            self.say(f"Cleared {cleared} merged PR{'' if cleared == 1 else 's'}", "green")
+
+    def open_pr(self, pr):
+        run(["open", pr["url"]])
+
+    def merge_pr(self, pr):
+        name = short_name(pr["url"])
+        if self.merge_armed_for != pr["url"] or self.shown_notice() is None:
+            self.merge_armed_for = pr["url"]
+            self.say(f"Press m again to merge {name}", "yellow")
+            return
+        self.merge_armed_for = None
+        self.show_progress(f"Merging {name}…")
+        merge(pr["url"])
+        self.poll_soon()
+        self.say(f"Merged {name}", "green")
+
+    def toggle_pr_automerge(self, pr):
+        enabled = toggle_automerge(pr["url"])
+        if enabled:
+            self.poll_soon()
+        self.say(f"Automerge {'on' if enabled else 'off'} for {short_name(pr['url'])}", "cyan" if enabled else "dim")
+
+    def update_pr_branch(self, pr):
+        name = short_name(pr["url"])
+        self.show_progress(f"Updating {name}'s branch…")
+        update_branch(pr["url"])
+        self.poll_soon()
+        self.say(f"Updated {name}'s branch", "green")
+
+    def unwatch_pr(self, pr):
+        stop_watching(pr["url"])
+        remaining = [url for url in self.order if url != pr["url"]]
+        index = min(self.order.index(pr["url"]), len(remaining) - 1)
+        self.selected_url = remaining[index] if remaining else None
+        self.say(f"Stopped watching {short_name(pr['url'])}", "dim")
+
+
+def script_modified():
+    return Path(prwatch_path()).stat().st_mtime
+
+
+def watch_until_script_changes(view):
+    started_modified = script_modified()
+    last_signature, last_render = None, 0.0
+    while script_modified() == started_modified:
+        if view.signature() != last_signature or time.monotonic() - last_render > VIEW_REFRESH_SECONDS:
+            view.render()
+            last_signature, last_render = view.signature(), time.monotonic()
+        for key in split_keys(read_keys(timeout=1)):
+            view.handle(key)
+
+
+def command_view(args):
+    view = View()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    VIEW_PID_FILE.write_text(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGWINCH, lambda *_: None)
+    terminal_settings = termios.tcgetattr(sys.stdin)
+    tty.setcbreak(sys.stdin)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    try:
+        watch_until_script_changes(view)
+    except KeyboardInterrupt:
+        return
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, terminal_settings)
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if VIEW_PID_FILE.exists() and VIEW_PID_FILE.read_text() == str(os.getpid()):
+            VIEW_PID_FILE.unlink()
+        view.rename_tab(REX_WINDOW_LABEL)
+    os.execv(prwatch_path(), [prwatch_path(), "view"])
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="prwatch", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    add = commands.add_parser("add", help="watch PRs under the current Rex session")
+    add.add_argument("prs", nargs="+", metavar="PR", help="PR URL")
+    add.add_argument("--automerge", action="store_true", default=None, help="merge once approved and mergeable")
+    add.add_argument("--no-automerge", dest="automerge", action="store_false", default=None)
+    add.add_argument("--category", help="group under this name instead of the Rex session's")
+    add.set_defaults(handler=command_add)
+
+    remove = commands.add_parser("rm", help="stop watching PRs")
+    remove.add_argument("prs", nargs="+", metavar="PR", help="PR URL or repo#number")
+    remove.set_defaults(handler=command_remove)
+
+    automerge_parser = commands.add_parser("automerge", help="turn automerge on or off for a PR")
+    automerge_parser.add_argument("pr", metavar="PR", help="PR URL or repo#number")
+    automerge_parser.add_argument("setting", choices=["on", "off"])
+    automerge_parser.set_defaults(handler=command_automerge)
+
+    commands.add_parser("list", help="print watched PRs").set_defaults(handler=command_list)
+    commands.add_parser("poll", help="check every PR once and merge the ready ones").set_defaults(handler=command_poll)
+    commands.add_parser("view", help="show the live status table").set_defaults(handler=command_view)
+    commands.add_parser("rex-tab", help="open the view in Rex unless it's running").set_defaults(handler=command_rex_tab)
+    commands.add_parser("install", help="poll every 2 minutes with launchd").set_defaults(handler=command_install)
+    commands.add_parser("uninstall", help="stop polling").set_defaults(handler=command_uninstall)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    try:
+        args.handler(args)
+    except PrwatchError as error:
+        print(f"prwatch: {error}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

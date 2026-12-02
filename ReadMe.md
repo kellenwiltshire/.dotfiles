@@ -133,6 +133,13 @@ still need a human:
 - Set Ghostty as the default terminal (Ghostty → Settings) — there's no clean CLI for it.
 - For work tooling: run `hs-dotfiles-init` to auth the private Homebrew tap, then
   `./setup.sh brew-bundle` to finish installing those formulae.
+- If setup warned that `~/Library/LaunchAgents` isn't writable, get admin from Self Service,
+  run `sudo chown "$USER":staff ~/Library/LaunchAgents`, then `./setup.sh prwatch`.
+- Sign `gh` in to GHE (`gh auth login --hostname hootsuite.ghe.com`) — [PR Watch](#pr-watch)
+  polls and merges through it.
+- Run `terminal-notifier -message test` once, then turn on its notifications in System Settings →
+  Notifications. macOS switches them off without asking, and [PR Watch](#pr-watch) notifies
+  through it.
 
 ### Linux (Omarchy)
 
@@ -536,6 +543,73 @@ bundling it, so it is installed once rather than per Node version: `npm "corepac
 In any repo that declares a `"packageManager"` field in `package.json`, `yarn` automatically
 uses that exact version — no manual `yarn set version` needed.
 
+## PR Watch
+
+`prwatch` (`macos/.local/bin/prwatch`) watches pull requests for you. It shows them in a Rex tab,
+sends a macOS notification when one is approved, merged, closed or starts failing CI, and can
+merge a PR as soon as it is approved and mergeable. The tab is interactive: select a PR to open,
+merge, update or unwatch it. The [cheatsheet](cheatsheet.md#pr-watch) has the commands and keys.
+
+The checking is done by a launchd job, `local.prwatch`, which `runs/94-prwatch.sh` installs
+with `prwatch install`. It runs `prwatch poll` at login and every two minutes after, so merging
+keeps working with Rex and Cursor closed. A job inside Rex would stop whenever Rex quit, and a
+loop in an agent's shell dies with the chat. The plist points at `~/.local/bin/prwatch` and lets
+its `python3` shebang resolve on the job's `PATH`. Pinning the interpreter that ran `install`
+breaks the job when Homebrew removes that Python version.
+
+On this Jamf-managed Mac, `~/Library/LaunchAgents` came owned by `root`, so nothing could be
+installed there. The setup step checks for that and prints the fix rather than failing the
+whole run: get admin from Self Service, run
+`sudo chown "$USER":staff ~/Library/LaunchAgents`, then `./setup.sh prwatch`. Bootstrapping
+the plist from somewhere else would work around the device policy rather than with it.
+
+Each poll reads every watched PR's author, review decision, CI rollup, merge state and draft
+flag through `gh`, eight PRs at a time. A PR with automerge on is acted on once it is open,
+approved and not a draft. Approved means GitHub's review decision, so a repo that doesn't require
+reviews never automerges. A merge state of `CLEAN`, or `HAS_HOOKS` (mergeable, with pre-receive
+hooks on the server), gets the PR merged: squash if the repo allows it, then a merge commit, then
+rebase. `BEHIND` gets `gh pr update-branch`, and the merge follows on a later poll once checks
+pass. Renovate PRs (author containing `renovate`) are left for Renovate to rebase instead, because
+Renovate stops updating a branch once someone else has committed to it. Merges and updates are
+made as you, through your `gh` login, and never use `--admin`, so branch rules still apply. Each
+"approved but blocked", failed-merge or failed-update notice is sent only once, and is sent again
+after new commits are pushed. Merged and closed PRs drop off 24 hours later.
+
+Notifications go through `terminal-notifier` rather than `osascript`, so clicking one opens its
+PR; clicking an AppleScript notification only opens Script Editor. macOS switches notifications
+off for `terminal-notifier` without asking, so they need turning on once in System Settings →
+Notifications. Until then every notification fails, and the PR that triggered it shows the
+`terminal-notifier` error in place of its title.
+
+The view groups PRs by the Rex session they were added from, using that session's _current_
+name, so renaming a session renames its group. `prwatch add` reads the session from `REX_BLOCK`,
+which is what makes it work for agents too: an agent running in a Rex pane files the PR under
+its own session. `macos/.cursor/rules/prwatch.mdc` tells agents the tool exists, and that a
+request for automerge counts as permission to merge. Within a group, PRs showing anything red
+come first and merged or closed ones last. The header counts ready, failing, behind, conflicting
+and merged PRs, and the view renames its tab with `rex window rename` to show the ready and
+failing counts, putting `prwatch` back when it exits.
+
+The view reads keys in cbreak mode, so each key acts without Enter and nothing typed lands on
+the table. `m` has to be pressed twice because a merge can't be undone; `x` doesn't, since a PR
+can be added back. The view restarts itself in place when the script file changes, so edits show
+up without reopening the tab. Both the view and the poller run whatever is on disk, so a script
+change saved in several separate writes can break a poll or a reload in between.
+
+`shared/.config/rex/init.lua` opens the tab when Rex starts. It waits for the Rex server to
+answer before running `prwatch rex-tab`, which does nothing if the view is already running and
+replaces the tab if its view has died. `rex-tab` finds the old tab by its name, `prwatch` or
+`prwatch · …`, since the view renames it. Rex's resume protocol isn't used for this, because a
+restored tab would only ever be a stale copy of what `rex-tab` would start anyway.
+
+State lives in `~/.local/state/prwatch/`: `watched.json` holds what you asked for and
+`status.json` holds the last poll. Commands that write them take `lock`. A poll fetches without
+it and takes it only to save, re-reading `watched.json` first, so nothing added, removed or
+cleared mid-poll is lost and the tab's keys never wait out a poll. A PR added mid-poll is checked
+before that poll exits, and `poll.lock` stops two polls from running at once. Look in
+`~/Library/Logs/prwatch.log` when something doesn't update; launchd's own view of the job is
+`launchctl print gui/$(id -u)/local.prwatch`.
+
 ## How it works
 
 ### Orchestrator
@@ -564,6 +638,7 @@ executable file in `runs/` in order:
 | `91-ssh-allowed-signers.sh` | Write `~/.ssh/allowed_signers` for SSH commit signing |
 | `92-nvim-bootstrap.sh`      | Neovim plugins, Mason tools, treesitter parsers       |
 | `93-tmux-plugins.sh`        | Clone tmux-sessionx, check fzf is new enough          |
+| `94-prwatch.sh`             | Install the [PR Watch](#pr-watch) launchd job (macOS only) |
 | `95-tmux-glyphs.sh`         | Restore the tab separator glyphs if they were stripped |
 
 Shared helpers (package install, git clone/update, OS detection) live in
@@ -577,7 +652,7 @@ Dotfiles are split into four `stow` packages:
 | Package   | Contents                                                                                                           | Stowed on |
 | --------- | ------------------------------------------------------------------------------------------------------------------ | --------- |
 | `shared/` | `.zshrc`, `.gitconfig-common`, `.gitignore_global`, Ghostty, Rex, tmux, Neovim, Cursor hooks, `.local/bin`         | always    |
-| `macos/`  | `.gitconfig` (work email), `.ssh/config`, `.aerospace.toml`, `.zshrc.local` (work aliases), Ghostty `config-local` | macOS     |
+| `macos/`  | `.gitconfig` (work email), `.ssh/config`, `.aerospace.toml`, `.zshrc.local` (work aliases), Ghostty `config-local`, `prwatch` and its Cursor rule | macOS     |
 | `linux/`  | `.gitconfig` (personal email), plus Hyprland on non-Debian Linux                                                 | Linux     |
 | `omarchy/` | Top-center notification service                                                                                | Omarchy   |
 

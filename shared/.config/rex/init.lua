@@ -204,6 +204,29 @@ if file_exists(rex_cli) then
   end
 end
 
+local open_pr_watch_tab = [[
+exec >>"$HOME/Library/Logs/prwatch.log" 2>&1
+attempts=0
+until "$1" --autostart=false whoami >/dev/null 2>&1; do
+  attempts=$((attempts + 1))
+  [ "$attempts" -lt 60 ] || { echo "$(date): Rex server didn't answer; PR Watch tab not opened"; exit 1; }
+  sleep 1
+done
+PATH="$(dirname "$1"):$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec "$2" rex-tab
+]]
+
+local prwatch = os.getenv("HOME") .. "/.local/bin/prwatch"
+if file_exists(rex_cli) and file_exists(prwatch) then
+  local lock = (os.getenv("TMPDIR") or "/tmp"):gsub("/$", "") .. "/prwatch-rex-tab.lock"
+  local _, err = rex.exec.start(
+    { "/usr/bin/lockf", "-s", "-t", "0", lock, "/bin/sh", "-c", open_pr_watch_tab, "sh", rex_cli, prwatch },
+    { detach = true, stdout = false, stderr = false }
+  )
+  if err ~= nil then
+    rex.log("error", "Couldn't open the PR Watch tab: " .. err)
+  end
+end
+
 -- ~/.cursor/hooks/rex-agent-status reports these. Cursor CLI installs both names.
 for _, cursor_agent in ipairs({ "cursor-agent", "agent" }) do
   rex.set("resume.trust." .. cursor_agent, { command = { cursor_agent, "--resume", rex.match.uuid } })
