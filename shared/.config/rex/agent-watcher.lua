@@ -1,6 +1,7 @@
 -- Run with `rex do agent-watcher.lua --all`. Cursor CLI only reports "waiting for you" through its
 -- terminal title ("<chat> - <emoji> <status>", not a documented interface), so this turns that title
--- into an OSC 7501 blocked report on the agent's terminal. The Cursor hooks report working and done.
+-- into an OSC 7501 blocked report on the agent's terminal. The Cursor hooks report working and done,
+-- but don't always get to report done, so a "Ready" title finishes a record they left working or blocked.
 
 local last_state_by_block = {}
 
@@ -42,6 +43,22 @@ local function is_waiting(state)
   return state == "permission" or state == "question"
 end
 
+local function reported_state(block_id)
+  local status, err = rex.block.call("com.superlogical.terminal", "program_status", { block_id = block_id })
+  if err ~= nil then
+    error(err, 0)
+  end
+  for _, record in ipairs(status.records) do
+    if record.id == nil then
+      return record.state
+    end
+  end
+end
+
+local function is_unfinished(reported)
+  return reported == "working" or reported == "blocked"
+end
+
 rex.on("terminal.title_changed", function(ctx, ev)
   local state = cursor_agent_state(ev.title or "")
   local previous = last_state_by_block[ctx.block_id]
@@ -53,5 +70,7 @@ rex.on("terminal.title_changed", function(ctx, ev)
     report_to_terminal_of(ev.owner, ctx.block_id, "blocked:kind=" .. state)
   elseif state == "working" and is_waiting(previous) then
     report_to_terminal_of(ev.owner, ctx.block_id, "working")
+  elseif state == "ready" and is_unfinished(reported_state(ctx.block_id)) then
+    report_to_terminal_of(ev.owner, ctx.block_id, "done")
   end
 end)
