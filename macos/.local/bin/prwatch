@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 import plistlib
+import random
+import re
 import select
 import shutil
 import signal
@@ -641,7 +643,7 @@ def command_rex_tab(args):
     print(f"Opened the {REX_WINDOW_LABEL} tab in {REX_SESSION_LABEL}")
 
 
-COLORS = {"green": "32", "yellow": "33", "red": "31", "cyan": "36", "dim": "2", "bold": "1"}
+COLORS = {"green": "32", "yellow": "33", "red": "31", "blue": "34", "magenta": "35", "cyan": "36", "dim": "2", "bold": "1"}
 
 
 def styled(text, color):
@@ -869,7 +871,153 @@ def split_keys(data):
 
 
 NAVIGATION_KEYS = {"j": 1, "k": -1, "\x1b[B": 1, "\x1b[A": -1}
+FOCUS_IN = "\x1b[I"
+FOCUS_OUT = "\x1b[O"
 FOOTER = "j/k select · o open · m merge · a automerge · u update branch · x unwatch · c clear merged · r poll"
+
+FRAME_SECONDS = 0.1
+DISSOLVE_SECONDS = 1.2
+MIN_SCENE_SIZE = (30, 8)
+ESCAPE_SEQUENCE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\]8;;[^\x1b]*\x1b\\")
+CONFETTI = "*+o·°"
+CONFETTI_COLORS = ["red", "green", "yellow", "blue", "magenta", "cyan"]
+
+
+def screen_rows(lines, width):
+    return sum(max(1, -(-len(ESCAPE_SEQUENCE.sub("", line)) // width)) for line in lines)
+
+
+def confetti(line, progress):
+    plain = ESCAPE_SEQUENCE.sub("", line)
+    front = len(plain) * min(1.0, progress * 2)
+    fade = max(0.0, progress * 2 - 1)
+    pieces = []
+    for column, char in enumerate(plain):
+        if column >= front:
+            pieces.append(styled(char, "dim"))
+        elif char == " " or random.random() < fade:
+            pieces.append(" ")
+        else:
+            pieces.append(styled(random.choice(CONFETTI), random.choice(CONFETTI_COLORS)))
+    return "".join(pieces).rstrip()
+
+
+class Canvas:
+    def __init__(self, width, height):
+        self.width = width
+        self.height = height
+        self.cells = [[(" ", None)] * width for _ in range(height)]
+
+    def draw(self, x, y, art, color=None):
+        for row, line in enumerate(art):
+            for column, char in enumerate(line):
+                if char != " " and 0 <= x + column < self.width and 0 <= y + row < self.height:
+                    self.cells[y + row][x + column] = (char, color)
+
+    def caption(self, text):
+        self.draw(max(0, (self.width - len(text)) // 2), self.height - 1, [text], "dim")
+
+    def rows(self):
+        return ["".join(styled(char, color) for char, color in row).rstrip() for row in self.cells]
+
+
+MOON = [
+    "   _..._",
+    " .:::::::.",
+    ":::::::::::",
+    ":::::::::::",
+    "`:::::::::'",
+    "  `':::''",
+]
+TWINKLE = ".·+*+·. "
+STAR_COLORS = {"*": "bold", "+": None}
+SHOOTING_STAR_FRAMES = 100
+
+
+def night_sky(canvas, frame, seed):
+    stars = random.Random(seed)
+    for _ in range(canvas.width * canvas.height // 25):
+        x, y, phase = stars.randrange(canvas.width), stars.randrange(canvas.height - 2), stars.randrange(32)
+        star = TWINKLE[(frame + phase) // 4 % len(TWINKLE)]
+        canvas.draw(x, y, [star], STAR_COLORS.get(star, "dim"))
+    canvas.draw(canvas.width - 16, 1, MOON, "yellow")
+    cycle, step = divmod(frame, SHOOTING_STAR_FRAMES)
+    shooter = random.Random(seed + cycle)
+    x, y = shooter.randrange(canvas.width // 2), shooter.randrange(max(1, canvas.height // 3))
+    canvas.draw(x + step * 3, y + step // 3, ["--=*"], "bold")
+    canvas.caption("No open PRs · the night is quiet")
+
+
+SUN = [" \\ | / ", "-- O --", " / | \\ "]
+CACTUS = [
+    "      ,*-.",
+    "      |  |",
+    "  ,.  |  |",
+    "  | |_|  | ,.",
+    "  `---.  |_| |",
+    "      |  .--`",
+    "      |  |",
+    "      |  |",
+]
+TUMBLEWEED_BOUNCE = [0, 1, 2, 3, 3, 2, 1, 0, 0]
+TUMBLEWEED_SPOKES = "-\\|/"
+
+
+def desert(canvas, frame, seed):
+    ground = canvas.height - 3
+    sand = random.Random(seed)
+    canvas.draw(2, 0, SUN, "yellow")
+    canvas.draw(0, ground, ["_" * canvas.width], "yellow")
+    canvas.draw(0, ground + 1, ["".join(sand.choice("  .  ,") for _ in range(canvas.width))], "dim")
+    canvas.draw(canvas.width * 2 // 3, ground - len(CACTUS) + 1, CACTUS, "green")
+    spoke = TUMBLEWEED_SPOKES[frame % len(TUMBLEWEED_SPOKES)]
+    bounce = TUMBLEWEED_BOUNCE[frame % len(TUMBLEWEED_BOUNCE)]
+    canvas.draw(frame % (canvas.width + 10) - 5, ground - 3 - bounce, [" .-. ", f"(@{spoke}@)", " '-' "], "yellow")
+    canvas.caption("No open PRs · nothing but tumbleweeds")
+
+
+FISH = {1: ["><>", "><(((°>"], -1: ["<><", "<°)))><"]}
+FISH_COLORS = ["yellow", "magenta", "cyan", "red", "green", "blue"]
+BUBBLES = ".oO"
+
+
+def aquarium(canvas, frame, seed):
+    sea = random.Random(seed)
+    floor = canvas.height - 2
+    canvas.draw(0, 0, ["".join("^" if (column + frame // 3) % 7 == 0 else "~" for column in range(canvas.width))], "cyan")
+    for _ in range(max(3, canvas.height // 3)):
+        direction = sea.choice([1, -1])
+        art = sea.choice(FISH[direction])
+        y, speed, start = sea.randrange(2, floor - 1), sea.randrange(1, 4), sea.randrange(canvas.width)
+        x = (start + direction * frame // speed) % (canvas.width + len(art)) - len(art)
+        canvas.draw(x, y, [art], sea.choice(FISH_COLORS))
+    for _ in range(max(2, canvas.width // 20)):
+        column, offset = sea.randrange(canvas.width), sea.randrange(100)
+        risen = (frame + offset) // 2 % floor
+        canvas.draw(column, floor - 1 - risen, [BUBBLES[risen * len(BUBBLES) // floor]], "cyan")
+    for _ in range(max(2, canvas.width // 12)):
+        column, height = sea.randrange(canvas.width), sea.randrange(2, 5)
+        for level in range(height):
+            canvas.draw(column, floor - 1 - level, ["(" if (frame // 5 + level) % 2 else ")"], "green")
+    canvas.draw(0, floor, ["".join(sea.choice("_._,_") for _ in range(canvas.width))], "yellow")
+    canvas.caption("No open PRs · just keep swimming")
+
+
+SCENES = [night_sky, desert, aquarium]
+
+
+class Scene:
+    def __init__(self):
+        self.draw_scene = random.choice(SCENES)
+        self.seed = random.randrange(1 << 30)
+        self.started = time.monotonic()
+
+    def rows(self, width, height):
+        if width < MIN_SCENE_SIZE[0] or height < MIN_SCENE_SIZE[1]:
+            return []
+        canvas = Canvas(width, height)
+        self.draw_scene(canvas, int((time.monotonic() - self.started) / FRAME_SECONDS), self.seed)
+        return canvas.rows()
 
 
 class View:
@@ -881,6 +1029,15 @@ class View:
         self.notice = None
         self.notice_until = 0.0
         self.merge_armed_for = None
+        self.focused = False
+        self.scene = None
+        self.dissolving_urls = set()
+        self.dissolve_started = None
+        self.statuses = {}
+        self.lines = []
+        self.footer = []
+        self.row_urls = {}
+        self.selected_line = 0
         self.actions = {"c": self.clear_merged_prs, "r": self.poll_now}
         self.pr_actions = {
             "o": self.open_pr,
@@ -909,11 +1066,12 @@ class View:
         self.tab_label = label
 
     def render(self):
-        width, height = shutil.get_terminal_size()
+        width = shutil.get_terminal_size().columns
         prs = load_watched()
         status = load_status()
         labels, label_problem = session_labels()
         statuses = {pr["url"]: status["prs"].get(pr["url"]) for pr in prs}
+        self.statuses = statuses
         counts = summary_counts([pr_status for pr_status in statuses.values() if pr_status])
         try:
             self.rename_tab(tab_label(counts))
@@ -945,22 +1103,58 @@ class View:
 
         rows = {pr["url"]: pr_row(pr, statuses[pr["url"]]) for pr in prs}
         widths = column_widths(list(rows.values()), width)
-        selected_line = 0
+        self.row_urls = {}
+        self.selected_line = 0
         for category in sorted(groups):
             urls = [pr["url"] for pr in groups[category]]
             selected = urls.index(self.selected_url) if self.selected_url in urls else None
+            first_row = len(lines) + 2
             if selected is not None:
-                selected_line = len(lines) + 2 + selected
+                self.selected_line = first_row + selected
+            self.row_urls.update({first_row + index: url for index, url in enumerate(urls)})
             lines += [styled(category, "bold")] + format_table([rows[url] for url in urls], widths, selected) + [""]
 
-        if label_problem:
-            lines.append(styled(label_problem, "yellow"))
-        lines.append(styled(FOOTER, "dim"))
-        top = max(0, selected_line + 1 - height)
-        sys.stdout.write("\x1b[H\x1b[2J" + "\n".join(lines[top : top + height]))
+        if all(pr_status and pr_status.get("state") != "OPEN" for pr_status in statuses.values()):
+            self.scene = self.scene or Scene()
+        else:
+            self.scene = None
+        self.lines = lines
+        self.footer = ([styled(label_problem, "yellow")] if label_problem else []) + [styled(FOOTER, "dim")]
+        self.draw()
+
+    def draw(self):
+        width, height = shutil.get_terminal_size()
+        lines = [self.dissolved(index, line) for index, line in enumerate(self.lines)]
+        if self.scene:
+            lines += self.scene.rows(width - 1, height - screen_rows(lines + self.footer, width))
+        lines += self.footer
+        top = max(0, self.selected_line + 1 - height)
+        shown = lines[top : top + height]
+        sys.stdout.write("\x1b[?2026h\x1b[H" + "\x1b[K\n".join(shown) + "\x1b[K\x1b[J\x1b[?2026l")
         sys.stdout.flush()
 
+    def dissolved(self, index, line):
+        if self.dissolve_started is None or self.row_urls.get(index) not in self.dissolving_urls:
+            return line
+        return confetti(line, self.dissolve_progress())
+
+    def dissolve_progress(self):
+        return (time.monotonic() - self.dissolve_started) / DISSOLVE_SECONDS
+
+    def animating(self):
+        return self.dissolve_started is not None or (self.scene is not None and self.focused)
+
+    def tick(self):
+        if self.dissolve_started is None or self.dissolve_progress() < 1:
+            return
+        self.dissolve_started = None
+        cleared = clear_merged()
+        self.say(f"Cleared {cleared} merged PR{'' if cleared == 1 else 's'}", "green")
+
     def handle(self, key):
+        if key in (FOCUS_IN, FOCUS_OUT):
+            self.focused = key == FOCUS_IN
+            return
         if key != "m":
             self.merge_armed_for = None
         try:
@@ -1000,11 +1194,15 @@ class View:
         self.say("Polling now", "green")
 
     def clear_merged_prs(self):
-        cleared = clear_merged()
-        if cleared == 0:
+        if self.dissolve_started is not None:
+            return
+        self.dissolving_urls = {
+            url for url, pr_status in self.statuses.items() if pr_status and pr_status.get("state") == "MERGED"
+        }
+        if not self.dissolving_urls:
             self.say("No merged PRs to clear", "dim")
-        else:
-            self.say(f"Cleared {cleared} merged PR{'' if cleared == 1 else 's'}", "green")
+            return
+        self.dissolve_started = time.monotonic()
 
     def open_pr(self, pr):
         run(["open", pr["url"]])
@@ -1050,10 +1248,13 @@ def watch_until_script_changes(view):
     started_modified = script_modified()
     last_signature, last_render = None, 0.0
     while script_modified() == started_modified:
+        view.tick()
         if view.signature() != last_signature or time.monotonic() - last_render > VIEW_REFRESH_SECONDS:
             view.render()
             last_signature, last_render = view.signature(), time.monotonic()
-        for key in split_keys(read_keys(timeout=1)):
+        elif view.animating():
+            view.draw()
+        for key in split_keys(read_keys(timeout=FRAME_SECONDS if view.animating() else 1)):
             view.handle(key)
 
 
@@ -1065,14 +1266,14 @@ def command_view(args):
     signal.signal(signal.SIGWINCH, lambda *_: None)
     terminal_settings = termios.tcgetattr(sys.stdin)
     tty.setcbreak(sys.stdin)
-    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1004h")
     try:
         watch_until_script_changes(view)
     except KeyboardInterrupt:
         return
     finally:
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, terminal_settings)
-        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[?1004l\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
         if VIEW_PID_FILE.exists() and VIEW_PID_FILE.read_text() == str(os.getpid()):
             VIEW_PID_FILE.unlink()
