@@ -5,7 +5,7 @@ alwaysApply: false
 
 # Watching PRs with prwatch
 
-`prwatch` is on PATH. It tracks PRs in the Rex "PR Watch" tab, checks them every 2 minutes through launchd, sends a notification when one is approved, merged, closed or failing CI, and can merge a PR once it's approved.
+`prwatch` is on PATH. It tracks PRs in the Rex "PR Watch" tab, checks them every 5 minutes through launchd, sends a notification when one is approved, merged, closed or failing CI, and can merge a PR once it's approved.
 
 When the user asks to watch, track or add a PR, run it from your own shell so the PR is grouped under your Rex session's name:
 
@@ -14,6 +14,7 @@ prwatch add https://hootsuite.ghe.com/hootsuite/hs-app-signup/pull/1022
 ```
 
 - Pass full PR URLs.
+- Never add `--automerge` or turn automerge on for `hootsuite/fe-global` PRs, even when the user asks for a merge. They merge through the Queue bot in #deploy-fe-global: the user queues, and once they're first, the branch is updated with its base and merged by hand.
 - Add `--automerge` only when the user asks for the PR to be merged. That request is the explicit permission the git rule requires. Once the PR is approved and mergeable, prwatch merges it, squashing if the repo allows it. If the branch falls behind its base, prwatch first runs `gh pr update-branch`, which pushes a merge commit to the PR branch; Renovate PRs are left for Renovate to rebase.
 - Use `--category NAME` only when the user names a group.
 - Other commands: `prwatch list`, `prwatch rm <url|repo#number>`, `prwatch automerge <url|repo#number> on|off`.

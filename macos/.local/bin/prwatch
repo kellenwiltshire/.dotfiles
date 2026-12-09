@@ -26,11 +26,12 @@ STATE_LOCK_FILE = STATE_DIR / "lock"
 POLL_LOCK_FILE = STATE_DIR / "poll.lock"
 VIEW_PID_FILE = STATE_DIR / "view.pid"
 LOG_FILE = Path.home() / "Library/Logs/prwatch.log"
+REVIEW_COMMENT = "/review"
 
 LAUNCHD_LABEL = "local.prwatch"
 LAUNCHD_PLIST = Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-POLL_INTERVAL_SECONDS = 120
+POLL_INTERVAL_SECONDS = 300
 POLL_WORKERS = 8
 FINISHED_RETENTION = datetime.timedelta(hours=24)
 
@@ -43,7 +44,36 @@ REX_WINDOW_LABEL = "prwatch"
 TAB_LABEL_SEPARATOR = " · "
 UNSORTED_CATEGORY = "Unsorted"
 
-PR_FIELDS = "title,url,author,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup,headRefOid,mergedAt,closedAt"
+PR_FIELDS = "title,url,author,state,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup,headRefOid,mergedAt,closedAt,reviews,comments"
+REVIEW_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewRequests(first: 100) {
+        nodes {
+          asCodeOwner
+          requestedReviewer {
+            ... on Team { handle: slug }
+            ... on User { handle: login }
+            ... on Bot { handle: login }
+            ... on Mannequin { handle: login }
+          }
+        }
+      }
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes { isResolved }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+HOLMES_SUMMARY_MARKER = "<!-- pr-review-orchestrator -->"
+HOLMES_DENIAL_MARKER = "<!-- pr-review-orchestrator:approval-denied:"
+HOLMES_FINDING_ROWS = {"New", "Still open"}
+HOLMES_REASON_PREFIX = "the automated risk assessment "
+HOLMES_LOGIN = "svc-holmes-bot"
+SEVERITY_LETTERS = {"Critical": "C", "High": "H", "Medium": "M", "Low": "L"}
 MERGEABLE_STATES = {"CLEAN", "HAS_HOOKS"}
 PENDING_CHECK_STATES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
 FAILED_CHECK_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -220,8 +250,85 @@ def check_state(check):
     return check.get("conclusion") or "PENDING"
 
 
+def fetch_review_activity(url):
+    host, owner, name, _, number = url.split("://", 1)[-1].split("/")[:5]
+    pages = gh_json(
+        [
+            "api",
+            "graphql",
+            "--hostname",
+            host,
+            "--paginate",
+            "--slurp",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+            "-f",
+            f"query={REVIEW_QUERY}",
+        ]
+    )
+    pull_requests = [page["data"]["repository"]["pullRequest"] for page in pages]
+    unresolved_threads = sum(
+        not thread["isResolved"] for pull_request in pull_requests for thread in pull_request["reviewThreads"]["nodes"]
+    )
+    code_owners = [
+        request["requestedReviewer"]["handle"]
+        for request in pull_requests[0]["reviewRequests"]["nodes"]
+        if request["asCodeOwner"]
+    ]
+    return unresolved_threads, code_owners
+
+
+def table_cells(line):
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def holmes_findings(body):
+    totals = dict.fromkeys(SEVERITY_LETTERS, 0)
+    columns = None
+    for line in body.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = table_cells(line)
+        if columns is None and set(SEVERITY_LETTERS) <= set(cells):
+            columns = cells
+        elif columns and cells[0] in HOLMES_FINDING_ROWS:
+            for column, value in zip(columns[1:], cells[1:]):
+                if column not in totals:
+                    continue
+                if not value.isdigit():
+                    raise PrwatchError(f"Can't read Holmes's findings table row: {line}")
+                totals[column] += int(value)
+    return totals
+
+
+def latest_holmes_review(reviews):
+    return next((review for review in reversed(reviews) if review["body"].startswith(HOLMES_SUMMARY_MARKER)), None)
+
+
+def reviewed_commit(review):
+    return review["commit"]["oid"] if review.get("commit") else None
+
+
+def short_reason(line):
+    return line.removeprefix("- ").split(" (")[0].rstrip(":").removeprefix(HOLMES_REASON_PREFIX)
+
+
+def holmes_denial(comments, head):
+    denials = [comment for comment in comments if comment["body"].startswith(f"{HOLMES_DENIAL_MARKER}{head}")]
+    if not denials:
+        return None
+    quoted = [line[1:].removeprefix(" ") for line in denials[-1]["body"].splitlines() if line.startswith(">")]
+    reasons = [short_reason(line) for line in quoted if line and not line[0].isspace()]
+    return ", ".join(reasons) or "declined auto-approval"
+
+
 def fetch_status(url):
     pr = gh_json(["pr", "view", url, "--json", PR_FIELDS])
+    holmes_review = latest_holmes_review(pr["reviews"])
     checks = [
         {"name": check.get("context") or check.get("name") or "check", "state": check_state(check)}
         for check in pr["statusCheckRollup"] or []
@@ -235,6 +342,7 @@ def fetch_status(url):
         ci = "passing"
     else:
         ci = "none"
+    unresolved_threads, code_owners = fetch_review_activity(url) if pr["state"] == "OPEN" else (0, [])
     return {
         "title": pr["title"],
         "author": pr["author"]["login"],
@@ -244,6 +352,11 @@ def fetch_status(url):
         "merge_state": pr["mergeStateStatus"],
         "ci": ci,
         "failing_checks": failing,
+        "unresolved_threads": unresolved_threads,
+        "code_owners": code_owners,
+        "holmes_findings": holmes_findings(holmes_review["body"]) if holmes_review else None,
+        "holmes_reviewed_head": bool(holmes_review) and reviewed_commit(holmes_review) == pr["headRefOid"],
+        "holmes_denial": holmes_denial(pr["comments"], pr["headRefOid"]),
         "head": pr["headRefOid"],
         "finished_at": pr["mergedAt"] or pr["closedAt"],
         "checked_at": to_iso(now()),
@@ -292,6 +405,32 @@ def attempt(pr, status, action, error_marker, failure, success):
         return status
     notify(pr, success)
     return fetch_status(pr["url"])
+
+
+def comment_review(url):
+    run(["gh", "pr", "comment", url, "--body", REVIEW_COMMENT])
+
+
+def request_review(pr, status, previous):
+    newly_watched = not previous.get("state")
+    if not (newly_watched or previous.get("review_pending")):
+        return status
+    if status["state"] != "OPEN":
+        return status
+    status["review_pending"] = True
+    if status["draft"] or describe_code_owners(status)[0] == "—":
+        return status
+    name = short_name(pr["url"])
+    try:
+        comment_review(pr["url"])
+    except PrwatchError as error:
+        if previous.get("review_error") != str(error):
+            notify(pr, f"Couldn't comment /review on {name}: {error}")
+        status["review_error"] = str(error)
+        return status
+    notify(pr, f"Commented /review on {name}")
+    del status["review_pending"]
+    return status
 
 
 def automerge(pr, status, previous):
@@ -402,6 +541,7 @@ def check_pr(pr, previous):
     try:
         status = fetch_status(pr["url"])
         notify_on_changes(pr, status, previous)
+        status = request_review(pr, status, previous)
         return automerge(pr, status, previous)
     except PrwatchError as error:
         log(f"{short_name(pr['url'])}: {error}")
@@ -520,11 +660,49 @@ def describe_review(status):
     }.get(status.get("review"), ("—", "dim"))
 
 
+def describe_code_owners(status):
+    owners = [owner for owner in status.get("code_owners") or [] if owner != HOLMES_LOGIN]
+    if not owners:
+        return "—", "dim"
+    return ", ".join(owners), "dim" if status.get("review") == "APPROVED" else "yellow"
+
+
 def describe_ci(status):
     if status.get("ci") == "failing":
         names = ", ".join(name.replace("continuous-integration/", "") for name in status["failing_checks"])
         return f"✗ {names}", "red"
     return {"passing": ("✓ passing", "green"), "running": ("… running", "yellow")}.get(status.get("ci"), ("—", "dim"))
+
+
+def describe_threads(status):
+    count = status.get("unresolved_threads")
+    return (f"{count} open", "yellow") if count else ("—", "dim")
+
+
+def holmes_color(findings, denial):
+    if findings and (findings["Critical"] or findings["High"]):
+        return "red"
+    if denial or (findings and findings["Medium"]):
+        return "yellow"
+    if findings and findings["Low"]:
+        return None
+    return "green"
+
+
+def describe_holmes(status):
+    findings = status.get("holmes_findings")
+    denial = status.get("holmes_denial") if status.get("review") != "APPROVED" else None
+    if findings is None and not denial:
+        return "—", "dim"
+    parts = []
+    if findings is not None:
+        counts = " ".join(
+            f"{findings[severity]}{letter}" for severity, letter in SEVERITY_LETTERS.items() if findings[severity]
+        )
+        parts.append((counts or "✓") + ("" if status["holmes_reviewed_head"] else " (old)"))
+    if denial:
+        parts.append(denial)
+    return " · ".join(parts), holmes_color(findings, denial)
 
 
 def describe_merge_state(status):
@@ -577,15 +755,18 @@ def poller_health(polled_at):
 
 def pr_row(pr, status):
     if not status:
-        return [(short_name(pr["url"]), None, pr["url"]), ("waiting for first poll", "dim", None)] + [("", None, None)] * 3 + [
-            ("on" if pr["automerge"] else "off", "cyan" if pr["automerge"] else "dim", None)
-        ]
+        automerge_cell = ("on" if pr["automerge"] else "off", "cyan" if pr["automerge"] else "dim", None)
+        blank_cells = [("", None, None)] * (len(TABLE_HEADERS) - 3)
+        return [(short_name(pr["url"]), None, pr["url"]), ("waiting for first poll", "dim", None), *blank_cells, automerge_cell]
     title = (f"⚠ {status['error']}", "red") if status.get("error") else (status["title"], None)
     return [
         (short_name(pr["url"]), None, pr["url"]),
         (*title, None),
         (*describe_review(status), None),
+        (*describe_code_owners(status), None),
         (*describe_ci(status), None),
+        (*describe_threads(status), None),
+        (*describe_holmes(status), None),
         (*describe_merge_state(status), None),
         ("on" if pr["automerge"] else "off", "cyan" if pr["automerge"] else "dim", None),
     ]
@@ -594,22 +775,28 @@ def pr_row(pr, status):
 def attention_order(pr, status):
     status = status or {}
     finished = status.get("state") in ("MERGED", "CLOSED")
-    shown_colors = {describe_review(status)[1], describe_ci(status)[1], describe_merge_state(status)[1]}
-    broken = bool(status.get("error")) or "red" in shown_colors
-    return finished, not broken, pr["url"]
+    shown_colors = {
+        describe_review(status)[1],
+        describe_ci(status)[1],
+        describe_holmes(status)[1],
+        describe_merge_state(status)[1],
+    }
+    needs_attention = bool(status.get("error")) or "red" in shown_colors or bool(status.get("unresolved_threads"))
+    return finished, not needs_attention, pr["url"]
 
 
-TABLE_HEADERS = ["PR", "TITLE", "REVIEW", "CI", "MERGE", "AUTO"]
+TABLE_HEADERS = ["PR", "TITLE", "REVIEW", "CODEOWNERS", "CI", "THREADS", "HOLMES", "MERGE", "AUTO"]
+MAX_COLUMN_WIDTHS = {"CODEOWNERS": 24, "CI": 20, "HOLMES": 32}
 TABLE_GAP = 2
 TABLE_INDENT = 2
 
 
 def column_widths(rows, width):
-    title_column = 1
-    ci_column = 3
-    ci_max_width = 20
-    widths = [max([len(header)] + [len(row[index][0]) for row in rows]) for index, header in enumerate(TABLE_HEADERS)]
-    widths[ci_column] = min(widths[ci_column], ci_max_width)
+    title_column = TABLE_HEADERS.index("TITLE")
+    widths = [
+        min(max([len(header)] + [len(row[index][0]) for row in rows]), MAX_COLUMN_WIDTHS.get(header, width))
+        for index, header in enumerate(TABLE_HEADERS)
+    ]
     others = sum(widths) - widths[title_column] + TABLE_GAP * (len(TABLE_HEADERS) - 1) + TABLE_INDENT
     widths[title_column] = max(10, min(widths[title_column], width - others))
     return widths
@@ -917,7 +1104,7 @@ def parse_args():
     commands.add_parser("poll", help="check every PR once and merge the ready ones").set_defaults(handler=command_poll)
     commands.add_parser("view", help="show the live status table").set_defaults(handler=command_view)
     commands.add_parser("rex-tab", help="open the view in Rex unless it's running").set_defaults(handler=command_rex_tab)
-    commands.add_parser("install", help="poll every 2 minutes with launchd").set_defaults(handler=command_install)
+    commands.add_parser("install", help=f"poll every {POLL_INTERVAL_SECONDS // 60} minutes with launchd").set_defaults(handler=command_install)
     commands.add_parser("uninstall", help="stop polling").set_defaults(handler=command_uninstall)
     return parser.parse_args()
 
