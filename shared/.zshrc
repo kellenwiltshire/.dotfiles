@@ -217,6 +217,8 @@ fi
 
 [[ -r /opt/homebrew/bin/hs-opskit-rc-zsh ]] && . /opt/homebrew/bin/hs-opskit-rc-zsh
 
+[[ -r ~/.zsh_secrets ]] && source ~/.zsh_secrets
+
 # Last, so the rex CLI matching the running server wins over any other copy on PATH.
 if [[ -n $REX_BIN_DIR ]]; then
   export PATH="$REX_BIN_DIR:$PATH"
