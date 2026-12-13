@@ -154,6 +154,12 @@ still need a human:
 - Log out/in for the `zsh` login-shell change and Docker group membership to take effect.
 - Hyprland and Ghostty are skipped; only the shared terminal config and Linux Git identity
   are stowed.
+- Setup installs Rex from Superlogical's stable APT repository and starts your personal
+  Rex server at boot with built-in Tailscale. To run just this step, use
+  `./setup.sh --debian install-rex` as your regular user.
+- For first-time enrollment, run `rex server tailscale login` and open the sign-in link.
+  Enable MagicDNS and HTTPS certificates on your tailnet, then use the HTTPS address
+  shown by `rex server status` to connect from your phone.
 
 ## Window management
 
