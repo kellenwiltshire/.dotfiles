@@ -685,7 +685,7 @@ managed by this repo are left untouched, so reruns stay clean.
 Run `./setup.sh --debian` on a new Debian machine. On a machine with the base
 setup already installed, run `./setup.sh --debian dev-tools` to repeat just
 the development tools step. It installs CMake, GDB, pipx, uv, PostgreSQL and
-Redis clients, SQLite, AWS CLI and Chromium with its Playwright system dependencies.
+Redis clients, SQLite and Chromium with its Playwright system dependencies.
 The package list
 and Playwright version live in `scripts/debian-tools.sh`.
 
