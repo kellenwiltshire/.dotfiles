@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -u
+source "$(dirname "$(realpath "$0")")/debian-tools.sh"
+online=false
+case "${1:-}" in
+  --online) online=true ;;
+  "") ;;
+  *) echo "Usage: dev-doctor [--online]" >&2; exit 2 ;;
+esac
+
+failed=0
+check() {
+  local label=$1
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'OK    %s\n' "$label"
+  else
+    printf 'CHECK %s\n' "$label"
+    failed=1
+  fi
+}
+
+github_ssh() {
+  timeout 12 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -T git@github.com 2>&1 |
+    grep -q 'successfully authenticated'
+}
+
+chromium() {
+  local cache=${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}
+  local browsers=("$cache"/chromium-*/chrome-linux*/chrome)
+  local browser
+  browser=$(printf '%s\n' "${browsers[@]}" | sort -V | tail -1)
+  timeout 10 "$browser" --version
+}
+
+for tool in git gh ssh make gcc g++ python3 pip3 uv node npm bun go docker "${dev_tools[@]}"; do
+  check "${tool%%:*}" command -v "${tool%%:*}"
+done
+check "Git identity" git var GIT_AUTHOR_IDENT
+check "Docker Compose" docker compose version
+check "Docker Buildx" docker buildx version
+check "Docker daemon" timeout 10 docker info
+check "Playwright Chromium" chromium
+
+if $online; then
+  check "GitHub CLI" timeout 12 gh api --hostname github.com user --silent
+  check "GitHub SSH" github_ssh
+fi
+exit "$failed"

@@ -636,6 +636,7 @@ executable file in `runs/` in order:
 | `50-install-docker.sh`      | Docker CLI, `buildx`, `compose`                       |
 | `55-install-ghostty.sh`     | Ghostty terminal (skipped on Debian)                   |
 | `60-install-bun.sh`         | `bun`                                                 |
+| `61-dev-tools.sh`           | [Debian development tools](#debian-development-tools) |
 | `70-install-go.sh`          | `go`                                                  |
 | `80-install-lazydocker.sh`  | `lazydocker`                                          |
 | `85-macos-defaults.sh`      | Apply macOS system defaults (macOS only)              |
@@ -678,3 +679,43 @@ linking, any existing real file that would be replaced is renamed to `<file>.bac
 managed by this repo are left untouched, so reruns stay clean.
 
 `PATH` entries for the installed tools (Bun, Go) live directly in `shared/.zshrc`.
+
+## Debian development tools
+
+Run `./setup.sh --debian` on a new Debian machine. On a machine with the base
+setup already installed, run `./setup.sh --debian dev-tools` to repeat just
+the development tools step. It installs CMake, GDB, pipx, uv, PostgreSQL and
+Redis clients, SQLite and Chromium with its Playwright system dependencies.
+The package list
+and Playwright version live in `scripts/debian-tools.sh`.
+
+After signing back in for Docker group membership, run `dev-doctor` from any
+directory. It checks local commands, Git identity, Docker and whether the newest cached
+Chromium binary can print its version. Use `gh auth login` and configure your GitHub SSH key separately.
+Run `dev-doctor --online` to include both GitHub checks. A failed check prints
+`CHECK` and sets the exit status to 1.
+
+Node defaults to LTS and Bun uses the existing installation or the latest
+release. Select runtime versions and install dependencies in each checkout
+according to its lockfile and version files. The machine setup leaves application
+settings, migrations and builds to the project.
+
+### Optional local PostgreSQL
+
+From the dotfiles directory, create a private password file once and start
+PostgreSQL 17 on loopback. Keep the file with the database volume.
+
+```bash
+db_env="$HOME/.config/dev-postgres.env"
+mkdir -p "$HOME/.config"
+if [ ! -e "$db_env" ]; then
+  (umask 077 && printf 'DEV_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$db_env")
+fi
+docker compose --env-file "$db_env" -f scripts/postgres.yml up -d --wait
+docker compose --env-file "$db_env" -f scripts/postgres.yml exec db psql -U dev -d dev -c 'SELECT 1'
+```
+
+Connect with user and database `dev` at `127.0.0.1:5433`. Set `DEV_DB_PORT`
+in the same file to change the host port. Use
+`docker compose --env-file "$db_env" -f scripts/postgres.yml stop` to stop
+the service and keep its data.

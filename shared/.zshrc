@@ -223,3 +223,6 @@ fi
 if [[ -n $REX_BIN_DIR ]]; then
   export PATH="$REX_BIN_DIR:$PATH"
 fi
+
+# bun completions
+[ -s "$BUN_INSTALL/_bun" ] && source "$BUN_INSTALL/_bun"

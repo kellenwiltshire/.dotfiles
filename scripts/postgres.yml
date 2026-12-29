@@ -1,0 +1,19 @@
+name: dev-postgres
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: dev
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: ${DEV_DB_PASSWORD:?Set DEV_DB_PASSWORD in a private env file}
+    ports:
+      - "127.0.0.1:${DEV_DB_PORT:-5433}:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "dev", "-d", "dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  data:
